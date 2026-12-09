@@ -12,6 +12,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex,nofollow">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" href="favicon.png">
@@ -212,6 +213,7 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .gate img{width:72px;height:72px;border-radius:18px}
 .gate h1{margin:12px 0 6px;font-size:24px}
 .gate p{color:var(--txt-2)}
+.big-btn{min-height:52px;font-size:16px;width:100%;justify-content:center;margin-top:6px}.big-btn svg{width:20px;height:20px}
 .gate input{width:100%;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--field);margin:8px 0}
 .set p{margin:8px 0;color:var(--txt-2);font-size:14px}
 .set .line{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
@@ -304,11 +306,25 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 <section class="gate glass" id="gate" hidden>
   <img src="icon-192.png" alt="">
   <h1>Ремонт</h1>
-  <p id="gateMsg">Затраты на ремонт открываются только по личной ссылке. Откройте её или вставьте сюда.</p>
-  <input id="gateInput" type="url" placeholder="https://…#s=…&amp;k=…" aria-label="Ссылка доступа" autocomplete="off">
-  <div class="line" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-    <button class="btn" id="gatePaste" type="button">Вставить из буфера</button>
-    <button class="btn pri" id="gateGo" type="button">Открыть</button>
+  <p id="gateMsg">Затраты на ремонт квартиры. Войдите через Telegram — без паролей.</p>
+  <div id="gateMain">
+    <button class="btn pri big-btn" id="tgLogin" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.5 4.3 2.9 11.4c-1 .4-1 1.6.1 1.9l4.6 1.5 1.8 5.6c.3.8 1.3 1 1.9.4l2.6-2.5 4.9 3.6c.7.5 1.7.1 1.9-.8l3.2-15c.2-1.1-.9-2-2.4-1.4z" fill="currentColor" stroke="none"/></svg>Войти через Telegram</button>
+    <div id="tgWait" hidden>
+      <p class="kbd" id="tgWaitTxt">Откройте Telegram и подтвердите вход. Эта страница откроется сама.</p>
+      <div class="line" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><a class="btn pri" id="tgOpen" href="#">Открыть Telegram</a><a class="btn" id="tgOpenWeb" href="#" target="_blank" rel="noopener">Не открылся? Ссылка</a></div>
+      <p class="hint">Код входа: <b id="tgPin"></b> — сверьте его в Telegram.</p>
+    </div>
+    <button class="clr" id="keyToggle" type="button" style="margin-top:10px">У меня есть ссылка доступа</button>
+    <div id="keyBox" hidden>
+      <input id="gateInput" type="url" placeholder="https://…#s=…&amp;k=…" aria-label="Ссылка доступа" autocomplete="off">
+      <div class="line" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        <button class="btn" id="gatePaste" type="button">Вставить из буфера</button>
+        <button class="btn pri" id="gateGo" type="button">Открыть</button>
+      </div>
+    </div>
+  </div>
+  <div id="gatePending" hidden>
+    <div class="line" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><button class="btn pri" id="pendCheck" type="button">Проверить</button><button class="btn" id="pendOther" type="button">Войти иначе</button></div>
   </div>
 </section>
 
@@ -406,29 +422,83 @@ const monthName=ym=>{const d=new Date(+ym.slice(0,4),+ym.slice(5,7)-1,1);return 
 let toastT=0;
 function toast(t,btn,fn){$('#toastTxt').textContent=t;const b=$('#toastBtn');b.hidden=!btn;b.textContent=btn||'';b.onclick=()=>{$('#toast').classList.remove('on');fn&&fn();};$('#toast').classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>$('#toast').classList.remove('on'),btn?6000:2600);}
 
-/* ================= доступ по ссылке ================= */
+/* ================= вход: Telegram, вход в браузере или секретная ссылка ================= */
+const SERVER_ID='AKfycbx9r3YSYDv1LRJLrG-mM2EMTQyaTMb31PFBi9_AxyfbaQxKs0zJ04-PPadzmKfpKgUAtw';   // адрес открыт: без входа сервер ничего не отдаёт
+const BOT_DEFAULT='obmer77_bot', APPNAME='zatraty';
+const TGA=(window.Telegram&&Telegram.WebApp&&Telegram.WebApp.initData)?Telegram.WebApp:null;
+if(TGA){try{TGA.ready();TGA.expand();}catch(e){}}
 function parseLink(str){
   str=String(str||'');const s=str.match(/[#&?]s=([\w-]{20,140})/),k=str.match(/[#&?]k=([A-Za-z0-9]{20,80})/);
   return s&&k?{s:s[1],k:k[1]}:null;
 }
+function wipeLocal(){ROWS=[];Q=[];META={};[LS.rows,LS.queue,LS.meta].forEach(ls.del);}
 function initAuth(){
   const fromHash=parseLink(location.hash);
-  if(fromHash){const old=ls.get(LS.auth,null);if(old&&(old.k!==fromHash.k||old.s!==fromHash.s)){ROWS=[];Q=[];META={};ls.del(LS.rows);ls.del(LS.queue);ls.del(LS.meta);}ls.set(LS.auth,fromHash);}
+  if(fromHash){const old=ls.get(LS.auth,null);if(!old||old.k!==fromHash.k||old.s!==fromHash.s)wipeLocal();ls.set(LS.auth,fromHash);}
+  if(TGA){AUTH={tg:1};return true;}
   AUTH=ls.get(LS.auth,null);
   return !!AUTH;
 }
-function showGate(msg){$('#gate').hidden=false;$('#app').hidden=true;$('#topbar').hidden=true;$('#fab').hidden=true;if(msg)$('#gateMsg').textContent=msg;}
-$('#gateGo').onclick=()=>{const a=parseLink($('#gateInput').value);if(!a){toast('Это не похоже на ссылку доступа');return;}ls.set(LS.auth,a);ROWS=[];Q=[];META={};ls.del(LS.rows);ls.del(LS.queue);ls.del(LS.meta);start();};
+function authBody(){return AUTH.tg?{initData:TGA.initData}:AUTH.t?{token:AUTH.t}:{k:AUTH.k};}
+function showGate(msg,pending){
+  $('#gate').hidden=false;$('#app').hidden=true;$('#topbar').hidden=true;$('#fab').hidden=true;
+  $('#gateMsg').textContent=msg||'Затраты на ремонт квартиры. Войдите через Telegram — без паролей.';
+  $('#gateMain').hidden=!!pending;$('#gatePending').hidden=!pending;$('#pendOther').hidden=!!TGA;
+  if(!pending&&WL.secret)wlResume();
+}
+$('#keyToggle').onclick=()=>{$('#keyBox').hidden=!$('#keyBox').hidden;if(!$('#keyBox').hidden)$('#gateInput').focus();};
+$('#gateGo').onclick=()=>{const a=parseLink($('#gateInput').value);if(!a){toast('Это не похоже на ссылку доступа');return;}wipeLocal();ls.set(LS.auth,a);start();};
 $('#gatePaste').onclick=async()=>{try{$('#gateInput').value=await navigator.clipboard.readText();}catch(e){toast('Не удалось прочитать буфер — вставьте вручную');}};
+$('#pendCheck').onclick=()=>{start();};
+$('#pendOther').onclick=()=>{ls.del(LS.auth);AUTH=null;showGate();};
+
+/* вход в браузере: секрет остаётся здесь, в Telegram уходит только код (начало SHA-256 от секрета) */
+const WL={secret:'',code:'',bot:BOT_DEFAULT,timer:0,until:0};
+const hexOf=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+const pinOf=c=>(parseInt(c.slice(0,6),16)%10000).toString().padStart(4,'0');
+async function wlStart(){
+  const b=new Uint8Array(32);crypto.getRandomValues(b);WL.secret=hexOf(b);
+  WL.code=hexOf(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(WL.secret))).slice(0,16);
+  ls.set('rz-weblogin',{secret:WL.secret,code:WL.code,at:Date.now()});
+  try{const r=await apiRaw('web_start',{code:WL.code});if(r.bot)WL.bot=r.bot;}catch(e){toast('Сервер не ответил — проверьте интернет');return;}
+  wlShow();
+}
+function wlResume(){const v=ls.get('rz-weblogin',null);if(v&&Date.now()-v.at<14*60e3){WL.secret=v.secret;WL.code=v.code;wlShow();}else{ls.del('rz-weblogin');WL.secret='';}}
+function wlShow(){
+  $('#tgLogin').hidden=true;$('#tgWait').hidden=false;$('#tgPin').textContent=pinOf(WL.code);
+  $('#tgOpen').href='tg://resolve?domain='+WL.bot+'&appname='+APPNAME+'&startapp=web_'+WL.code;
+  $('#tgOpenWeb').href='https://t.me/'+WL.bot+'/'+APPNAME+'?startapp=web_'+WL.code;
+  clearInterval(WL.timer);WL.until=Date.now()+14*60e3;WL.timer=setInterval(wlPoll,2500);
+}
+async function wlPoll(){
+  if(document.hidden)return;
+  if(Date.now()>WL.until){clearInterval(WL.timer);ls.del('rz-weblogin');WL.secret='';$('#tgWait').hidden=true;$('#tgLogin').hidden=false;toast('Время входа вышло — нажмите ещё раз');return;}
+  try{const ua=(navigator.userAgent.match(/iPhone|iPad|Android|Mac|Windows|Linux/)||['браузер'])[0];
+    const r=await apiRaw('web_poll',{secret:WL.secret,ua});
+    if(r.token){clearInterval(WL.timer);ls.del('rz-weblogin');WL.secret='';wipeLocal();ls.set(LS.auth,{t:r.token});start();}
+  }catch(e){}
+}
+$('#tgLogin').onclick=wlStart;
+/* в Telegram: подтверждение входа в браузере (ссылка …?startapp=web_<код>) */
+function tgApprovePrompt(){
+  const sp=String((TGA&&TGA.initDataUnsafe&&TGA.initDataUnsafe.start_param)||'');const m=sp.match(/^web_([0-9a-f]{16})$/);
+  if(!m||tgApprovePrompt.done)return;tgApprovePrompt.done=1;
+  $('#sheet').innerHTML=`<div class="sh-head"><h2 id="shTitle">Вход в браузере</h2></div><p style="font-size:15px">Открыть «Ремонт» в браузере под вашим Telegram? Код входа: <b>${pinOf(m[1])}</b> — он должен совпадать с кодом на экране браузера.</p>
+    <div class="acts-bottom"><button class="btn pri" type="button" id="apOk">Разрешить вход</button><button class="btn" type="button" data-close>Отмена</button></div>`;
+  $('#scrim').classList.add('on');
+  $('#apOk').onclick=async()=>{$('#apOk').disabled=true;try{await api('web_approve',{code:m[1]});closeForm();toast('Готово — вернитесь в браузер, он откроется сам');}
+    catch(e){$('#apOk').disabled=false;toast(e.code==='expired'?'Код устарел — в браузере нажмите «Войти через Telegram» ещё раз':'Не получилось — проверьте интернет');}};
+}
 
 /* ================= сервер ================= */
-async function api(op,data){
-  const url='https://script.google.com/macros/s/'+AUTH.s+'/exec';
-  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({op,k:AUTH.k},data||{}))});
+async function apiRaw(op,data){
+  const url='https://script.google.com/macros/s/'+((AUTH&&AUTH.s)||SERVER_ID)+'/exec';
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({op},data||{}))});
   const j=await r.json();
-  if(!j.ok){const e=new Error(j.err||'err');e.code=j.err;e.msg=j.msg;throw e;}
+  if(!j.ok){const e=new Error(j.err||'err');e.code=j.err;e.msg=j.msg;e.you=j.you;throw e;}
   return j;
 }
+const api=(op,data)=>apiRaw(op,Object.assign(authBody(),data||{}));
 let busy=false,again=false,syncErr='';
 async function sync(op){
   if(!AUTH)return;
@@ -439,10 +509,13 @@ async function sync(op){
     const j=ops.length&&ROLE==='edit'?await api('sync',{ops,by:NAME||'без имени'}):await api(op||'pull');
     Q=Q.slice(ops.length);ls.set(LS.queue,Q);
     ROWS=j.rows||[];ls.set(LS.rows,ROWS);
-    ROLE=j.role;META.role=j.role;if(j.links)META.links=j.links;if(j.sheet)META.sheet=j.sheet;META.at=Date.now();ls.set(LS.meta,META);
+    ROLE=j.role;META.role=j.role;META.you=j.you||null;if(j.links)META.links=j.links;if(j.sheet)META.sheet=j.sheet;
+    if(j.members){META.members=j.members;META.requests=j.requests||[];}if(j.bot)WL.bot=j.bot;META.at=Date.now();ls.set(LS.meta,META);
+    if(META.you&&META.you.owner&&(META.requests||[]).length&&!sync.told){sync.told=1;toast('Просят доступ: '+META.requests.map(r=>r.name).join(', '),'Открыть',openSettings);}
     syncErr='';
   }catch(e){
-    if(e.code==='auth'){busy=false;ls.del(LS.auth);showGate('Эта ссылка больше не действует. Попросите новую ссылку и вставьте её сюда.');return;}
+    if(e.code==='auth'){busy=false;const was=AUTH;if(!TGA)ls.del(LS.auth);AUTH=TGA?AUTH:null;showGate(TGA?'Не удалось проверить вход через Telegram. Закройте и откройте приложение ещё раз.':was&&was.t?'Вход на этом устройстве закончился или его отключил владелец. Войдите ещё раз.':'Эта ссылка больше не действует. Войдите через Telegram или вставьте новую ссылку.');return;}
+    if(e.code==='pending'){busy=false;showGate('Запрос на доступ отправлен владельцу. Когда он одобрит — нажмите «Проверить».',true);return;}
     if(e.code==='readonly'){Q=[];ls.set(LS.queue,Q);ROLE='view';META.role='view';ls.set(LS.meta,META);syncErr='';toast('Ссылка только для просмотра — изменения не сохранены');}
     else syncErr=e.code==='server'?('Ошибка сервера: '+(e.msg||'')):'off';
   }finally{busy=false;setStatus();render();if(again){again=false;sync();}}
@@ -754,10 +827,10 @@ function saveForm(){
   const sum=r2(r.qty!=null?r.qty*r.price:r.price);
   const row={id:r.id,date:r.date,room:r.room,sec:r.sec,kind:r.kind,name:r.name,qty:r.qty,unit:r.qty!=null?r.unit:'',price:r.price,sum,cur:r.cur,
     fx:fx||null,fxc:fxc||null,fxDate:r.fxDate||'',status:r.status,shop:r.shop,link:/^https?:\/\//i.test(r.link)?r.link:'',note:r.note,
-    by:FORM.orig?FORM.orig.by:(NAME||''),at:FORM.orig?FORM.orig.at:0};
+    by:FORM.orig?FORM.orig.by:((META.you&&META.you.name)||NAME||''),at:FORM.orig?FORM.orig.at:0};
   if(fx&&fxc){row.byn=r2(sum*fxc);row.usd=r2(row.byn/fx);}else{row.byn=null;row.usd=0;}
   const wasNew=FORM.isNew;closeForm();
-  if(!NAME&&wasNew)askName();
+  if(!NAME&&wasNew&&!(META.you&&META.you.name))askName();
   enqueue({t:'put',row});
   toast(wasNew?'Добавлено':'Сохранено');
 }
@@ -769,30 +842,47 @@ function askName(){
   $('#scrim').classList.add('on');setTimeout(()=>$('#nm').focus(),50);
   $('#nmOk').onclick=()=>{NAME=$('#nm').value.trim().slice(0,40);ls.set(LS.name,NAME);closeForm();};
 }
+function membersHtml(){
+  const M=META.members||[],R=META.requests||[];
+  const rl=r=>r==='owner'?'владелец':r==='view'?'просмотр':'изменение';
+  return `<p style="margin-top:16px"><b>Участники через Telegram</b></p>
+    ${R.length?`<div class="list glass" style="margin:6px 0 10px">${R.map(r=>`<div class="item" style="cursor:default"><span class="n">${esc(r.name)} ${r.user?'<span class="muted">@'+esc(r.user)+'</span>':''} <span class="tag plan">просит доступ</span></span><span></span>
+      <span class="m" style="grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><button class="btn pri" type="button" data-req="${r.id}" data-role="edit">Изменение</button><button class="btn" type="button" data-req="${r.id}" data-role="view">Просмотр</button><button class="btn danger" type="button" data-reqno="${r.id}">Отклонить</button></span></div>`).join('')}</div>`:''}
+    <div class="list glass" style="margin:6px 0">${M.map(m=>`<div class="item" style="cursor:default"><span class="n">${esc(m.name)} ${m.user?'<span class="muted">@'+esc(m.user)+'</span>':''}</span>
+      <span class="s2">${m.role==='owner'?'владелец':`<select data-mem="${m.id}" aria-label="Права ${esc(m.name)}" style="padding:6px 8px;border-radius:10px;border:1px solid var(--line);background:var(--field)"><option value="edit"${m.role==='edit'?' selected':''}>изменение</option><option value="view"${m.role==='view'?' selected':''}>просмотр</option><option value="remove">убрать доступ</option></select>`}</span></div>`).join('')}</div>
+    <p class="hint">Пригласить: отправьте ссылку <b>t.me/${esc(WL.bot)}/${APPNAME}</b> или адрес сайта. Человек нажмёт «Войти через Telegram», а вы одобрите здесь.</p>`;
+}
 function openSettings(){
-  const L=META.links;
+  const L=META.links,you=META.you,owner=!!(you&&you.owner);
   $('#sheet').innerHTML=`<div class="sh-head"><h2 id="shTitle">Настройки и доступ</h2><button class="iconbtn" type="button" data-close aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
   <div class="set">
-    <label class="fld"><span>Ваше имя (столбец «Внёс»)</span><input id="setName" maxlength="40" value="${esc(NAME)}" placeholder="Имя"></label>
-    <p>Доступ: <b>${ROLE==='edit'?'редактирование':'только просмотр'}</b>. Данные лежат в вашей Google Таблице; открыть их можно только по ссылке с ключом.</p>
-    ${ROLE==='edit'&&META.sheet?`<div class="line"><a class="btn" href="${esc(META.sheet)}" target="_blank" rel="noopener">Открыть Google Таблицу ↗</a></div>`:''}
-    ${ROLE==='edit'&&L?`<p>Поделиться:</p><div class="line"><button class="btn" type="button" data-copy="${esc(L.edit)}">Копировать ссылку с правом изменения</button><button class="btn" type="button" data-copy="${esc(L.view)}">Копировать ссылку только для просмотра</button></div>
-      <p class="hint">Ссылкой с правом изменения делитесь только с семьёй. Если ссылка ушла не туда — выполните в Apps Script функцию newLinks: старые ссылки перестанут работать.</p>`:''}
+    ${you?`<p>Вы вошли как <b>${esc(you.name)}</b> через Telegram${you.web?' (в этом браузере)':''} · ${owner?'владелец':ROLE==='edit'?'право изменения':'только просмотр'}.</p>`
+      :`<label class="fld"><span>Ваше имя (столбец «Внёс»)</span><input id="setName" maxlength="40" value="${esc(NAME)}" placeholder="Имя"></label>
+        <p>Доступ по ссылке: <b>${ROLE==='edit'?'редактирование':'только просмотр'}</b>.</p>`}
+    ${META.sheet?`<div class="line"><a class="btn" href="${esc(META.sheet)}" target="_blank" rel="noopener">Открыть Google Таблицу ↗</a></div>`:''}
+    ${owner?membersHtml():''}
+    ${L?`<p style="margin-top:16px"><b>Запасной вход по ссылке</b> (без Telegram)</p><div class="line"><button class="btn" type="button" data-copy="${esc(L.edit)}">Копировать ссылку с правом изменения</button><button class="btn" type="button" data-copy="${esc(L.view)}">Копировать ссылку только для просмотра</button></div>
+      <p class="hint">Если ссылка ушла не туда — выполните в Apps Script функцию newLinks: старые ссылки перестанут работать.</p>`:''}
     <p style="margin-top:16px"><b>Иконка на экране</b></p>
-    <div class="kbd">iPhone: Safari → «Поделиться» → «На экран “Домой”».<br>Android: Chrome → ⋮ → «Добавить на главный экран».<br>Mac: Chrome → ⋮ → «Трансляция, сохранение и отправка» → «Установить страницу как приложение»; Safari → «Файл» → «Добавить в Dock».<br>Если значок открылся без данных — вставьте ссылку доступа ещё раз.</div>
+    <div class="kbd">В Telegram: <b>t.me/${esc(WL.bot)}/${APPNAME}</b> → ⋮ → «Добавить на главный экран».<br>iPhone: Safari → «Поделиться» → «На экран “Домой”».<br>Android: Chrome → ⋮ → «Добавить на главный экран».<br>Mac: Chrome → ⋮ → «Трансляция, сохранение и отправка» → «Установить страницу как приложение»; Safari → «Файл» → «Добавить в Dock».<br>Значок спросит вход один раз — «Войти через Telegram».</div>
     <p style="margin-top:16px"><b>Связь с квартирой</b></p>
     <div class="line"><a class="btn" href="https://yradkin.github.io/priemka/" target="_blank" rel="noopener">Обмер · 77 ↗</a><a class="btn" href="https://yradkin.github.io/remont/" target="_blank" rel="noopener">Ремонт · Тип 13 (3D) ↗</a></div>
-    <div class="line" style="margin-top:18px"><button class="btn" type="button" id="syncNow">Обновить сейчас</button><button class="btn danger" type="button" id="logout">Выйти на этом устройстве</button></div>
+    <div class="line" style="margin-top:18px"><button class="btn" type="button" id="syncNow">Обновить сейчас</button>${TGA?'':'<button class="btn danger" type="button" id="logout">Выйти на этом устройстве</button>'}</div>
     <p class="hint">Последняя синхронизация: ${META.at?new Date(META.at).toLocaleString('ru-RU'):'—'}${Q.length?' · не отправлено: '+Q.length:''}</p>
   </div>`;
   $('#scrim').classList.add('on');document.body.style.overflow='hidden';$('#sheet').scrollTop=0;
-  $('#setName').addEventListener('change',()=>{NAME=$('#setName').value.trim().slice(0,40);ls.set(LS.name,NAME);toast('Имя сохранено');});
+  const sn=$('#setName');if(sn)sn.addEventListener('change',()=>{NAME=sn.value.trim().slice(0,40);ls.set(LS.name,NAME);toast('Имя сохранено');});
   $('#sheet').querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{try{await navigator.clipboard.writeText(b.dataset.copy);toast('Ссылка скопирована');}catch(e){prompt('Скопируйте ссылку:',b.dataset.copy);}});
+  const memOp=async(op,data,msg)=>{try{const r=await api(op,data);META.members=r.members;META.requests=r.requests;ls.set(LS.meta,META);toast(msg);openSettings();}catch(e){toast('Не получилось — проверьте интернет');}};
+  $('#sheet').querySelectorAll('[data-req]').forEach(b=>b.onclick=()=>memOp('req_ok',{id:+b.dataset.req,role:b.dataset.role},'Доступ открыт — человеку придёт сообщение в Telegram'));
+  $('#sheet').querySelectorAll('[data-reqno]').forEach(b=>b.onclick=()=>memOp('req_no',{id:+b.dataset.reqno},'Запрос отклонён'));
+  $('#sheet').querySelectorAll('[data-mem]').forEach(sel=>sel.onchange=()=>memOp('member_set',{id:+sel.dataset.mem,role:sel.value},sel.value==='remove'?'Доступ убран на всех устройствах':'Права изменены'));
   $('#syncNow').onclick=()=>{sync('hello');toast('Обновляю…');};
-  const lo=$('#logout');lo.onclick=()=>{
+  const lo=$('#logout');if(lo)lo.onclick=async()=>{
     if(Q.length&&!lo.classList.contains('arm')){lo.classList.add('arm');lo.textContent='Есть неотправленные ('+Q.length+'). Всё равно выйти?';return;}
     if(!lo.classList.contains('arm')){lo.classList.add('arm');lo.textContent='Точно выйти?';return;}
-    [LS.auth,LS.rows,LS.queue,LS.meta].forEach(ls.del);AUTH=null;ROWS=[];Q=[];META={};closeForm();history.replaceState(null,'',location.pathname);showGate('Вы вышли. Чтобы открыть затраты снова, откройте или вставьте ссылку доступа.');};
+    if(AUTH&&AUTH.t){try{await api('web_logout',{token:AUTH.t});}catch(e){}}
+    ls.del(LS.auth);wipeLocal();AUTH=null;closeForm();history.replaceState(null,'',location.pathname);showGate('Вы вышли на этом устройстве.');};
 }
 
 /* ================= события ================= */
@@ -814,8 +904,8 @@ $('#fab').onclick=()=>openForm(null,F.room||F.sec?{room:F.room||'Вся квар
 $('#setBtn').onclick=openSettings;
 $('#themeBtn').onclick=()=>{const dark=document.documentElement.getAttribute('data-theme')?document.documentElement.getAttribute('data-theme')==='dark':matchMedia('(prefers-color-scheme: dark)').matches;const n=dark?'light':'dark';document.documentElement.setAttribute('data-theme',n);try{localStorage.setItem('rz-theme',n);}catch(e){}};
 window.addEventListener('online',()=>sync());
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&AUTH)sync();});
-setInterval(()=>{if(!document.hidden&&AUTH&&!$('#scrim').classList.contains('on'))sync();},60000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&AUTH&&!$('#app').hidden)sync();});
+setInterval(()=>{if(!document.hidden&&AUTH&&!$('#app').hidden&&!$('#scrim').classList.contains('on'))sync();},60000);
 window.addEventListener('hashchange',()=>{if(parseLink(location.hash))start();});
 
 function start(){
@@ -823,6 +913,7 @@ function start(){
   ROWS=ls.get(LS.rows,[]);Q=ls.get(LS.queue,[]);META=ls.get(LS.meta,{});ROLE=META.role||'edit';
   $('#gate').hidden=true;$('#app').hidden=false;$('#topbar').hidden=false;
   render();sync('hello');getRates(today()).then(()=>render());
+  if(TGA)tgApprovePrompt();
 }
 start();
 if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});

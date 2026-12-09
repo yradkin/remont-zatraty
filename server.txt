@@ -24,9 +24,16 @@
  * Полезные функции:
  *  showLinks      — показать ссылки доступа;
  *  newLinks       — выдать новые ключи (старые ссылки перестанут работать);
- *  rebuildSummary — пересобрать лист «Сводка» и оформление таблицы.
+ *  rebuildSummary — пересобрать лист «Сводка» и оформление таблицы;
+ *  showMembers    — кто имеет доступ через Telegram и кто ждёт одобрения;
+ *  resetOwner     — сбросить участников (следующий вошедший через Telegram станет владельцем).
+ *
+ * Вход через Telegram (v2): мини-приложение бота «Обмера» (t.me/<бот>/zatraty) и вход в браузере
+ * с подтверждением в Telegram. Нужно свойство скрипта BOT_TOKEN — тот же токен, что у «Обмера».
+ * Первый вошедший через Telegram — владелец. Остальные отправляют запрос, владелец одобряет в приложении
+ * («Настройки» → «Участники»): право изменения или только просмотр. Секретные ссылки работают как раньше.
  */
-const SERVER_VERSION = 1;
+const SERVER_VERSION = 2;
 const APP_URL_DEFAULT = 'https://yradkin.github.io/remont-zatraty/';
 const SHEET_TITLE = 'Ремонт — затраты';
 const S_MAIN = 'Затраты', S_SUM = 'Сводка', S_TRASH = 'Корзина', S_LOG = 'Журнал';
@@ -45,6 +52,9 @@ const KINDS = ['Материалы', 'Работа', 'Инструмент', 'Д
 const STATUSES = ['Оплачено', 'План'];
 const CURS = ['BYN', 'USD', 'EUR', 'RUB'];
 const MAX_OPS = 200;
+const MAX_AGE_SEC = 30 * 24 * 3600;   // сколько живёт подпись Telegram
+const WEB_DAYS = 200;                 // сколько дней действует вход в браузере
+const MAX_MEMBERS = 12;
 
 /* ================= веб-приложение ================= */
 
@@ -58,11 +68,24 @@ function doPost(e) {
   let req;
   try { req = JSON.parse(e.postData.contents); } catch (err) { return out_({ ok: false, err: 'bad_json' }); }
   const P = PropertiesService.getScriptProperties();
-  const role = roleOf_(P, req && req.k);
-  if (!role) { Utilities.sleep(400); return out_({ ok: false, err: 'auth' }); }
   try { rememberUrl_(); } catch (e2) {}
   try {
+    if (req.op === 'web_start' || req.op === 'web_poll') return out_(webLogin_(req));   // вход в браузере — до проверки
+    /* кто это: секретная ссылка, Telegram (initData) или вход в браузере (token) */
+    let role = roleOf_(P, req && req.k), who = null, owner = false;
+    if (!role) {
+      who = auth_(req.initData) || webAuth_(req.token);
+      if (who) {
+        const m = memberOf_(who);
+        if (m === 'pending') return out_({ ok: false, err: 'pending', you: { name: who.name } });
+        if (m) { role = m.role === 'view' ? 'view' : 'edit'; owner = m.role === 'owner'; }
+      }
+    }
+    if (!role) { Utilities.sleep(400); return out_({ ok: false, err: 'auth' }); }
     if (req.op === 'rates') return out_({ ok: true, rates: rates_(req.date) });
+    if (req.op === 'web_approve') return out_(who && !who.web ? webApprove_(who, req) : { ok: false, err: 'tg_only' });
+    if (req.op === 'web_logout') return out_(webLogout_(req.token));
+    if (/^(members|member_set|req_ok|req_no)$/.test(req.op)) return out_(owner ? membersOp_(req) : { ok: false, err: 'owner_only' });
     const lock = LockService.getScriptLock();
     lock.waitLock(25000);
     try {
@@ -72,10 +95,15 @@ function doPost(e) {
         if (role !== 'edit') return out_({ ok: false, err: 'readonly' });
         const ops = Array.isArray(req.ops) ? req.ops : [];
         if (ops.length > MAX_OPS) return out_({ ok: false, err: 'too_many' });
-        saved = applyOps_(ss, ops, clip_(req.by, 40) || 'без имени');
+        saved = applyOps_(ss, ops, who ? who.name : (clip_(req.by, 40) || 'без имени'));
       }
       const res = { ok: true, role: role, rows: readRows_(ss), saved: saved, v: SERVER_VERSION, now: Date.now() };
-      if (role === 'edit' && req.op === 'hello') { res.links = links_(P); res.sheet = ss.getUrl(); }
+      if (who) res.you = { id: who.id, name: who.name, owner: owner, web: !!who.web };
+      if (req.op === 'hello') {
+        res.bot = botName_();
+        if (owner || (!who && role === 'edit')) { res.links = links_(P); res.sheet = ss.getUrl(); }
+        if (owner) { const L = lists_(); res.members = L.members; res.requests = L.requests; }
+      }
       return out_(res);
     } finally { try { lock.releaseLock(); } catch (e3) {} }
   } catch (err) {
@@ -519,4 +547,183 @@ function classify(name){
   if(!k&&c&&c.v==='Документы и согласования')k={v:'Работа',w:c.w};   // документы — это услуги, не материалы
   if(k&&k.v==='Инструмент'&&(!c||c.v==='Техника')){const t=s.match(CL_TOOL_SEC);c=t?{v:'Отделка',w:t[0]}:null;}
   return {kind:k?k.v:'Материалы',kindBy:k&&k.w,sec:c?c.v:'Прочее',secBy:c&&c.w,room:r?r.v:'',roomBy:r&&r.w,known:!!(k||c)};
+}
+
+
+/* ================= вход через Telegram ================= */
+
+function auth_(initData) {
+  if (!initData) return null;
+  const token = PropertiesService.getScriptProperties().getProperty('BOT_TOKEN');
+  if (!token) return null;
+  const params = {};
+  String(initData).split('&').forEach(pair => {
+    const i = pair.indexOf('=');
+    if (i > 0) params[decodeURIComponent(pair.slice(0, i))] = decodeURIComponent(pair.slice(i + 1).replace(/\+/g, '%20'));
+  });
+  const hash = params.hash;
+  if (!hash) return null;
+  const check = Object.keys(params).filter(k => k !== 'hash').sort().map(k => k + '=' + params[k]).join('\n');
+  const secret = Utilities.computeHmacSha256Signature(Utilities.newBlob(token).getBytes(), Utilities.newBlob('WebAppData').getBytes());
+  const sig = Utilities.computeHmacSha256Signature(Utilities.newBlob(check).getBytes(), secret);
+  if (hex_(sig) !== hash) return null;
+  if (Date.now() / 1000 - (+params.auth_date || 0) > MAX_AGE_SEC) return null;
+  let u = {};
+  try { u = JSON.parse(params.user || '{}'); } catch (e) { return null; }
+  if (!u.id) return null;
+  return { id: +u.id, name: clip_([u.first_name, u.last_name].filter(Boolean).join(' ') || ('id' + u.id), 40), user: clip_(u.username, 40) };
+}
+
+function hex_(bytes) { return bytes.map(b => ('0' + ((b + 256) % 256).toString(16)).slice(-2)).join(''); }
+function sha_(str) { return hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(str))); }
+function jget_(k, d) { const v = PropertiesService.getScriptProperties().getProperty(k); try { return v ? JSON.parse(v) : d; } catch (e) { return d; } }
+function jset_(k, v) { PropertiesService.getScriptProperties().setProperty(k, JSON.stringify(v)); }
+
+/** Участник: owner / edit / view. Не участник — попадает в запросы ('pending'). Первый через Telegram — владелец. */
+function memberOf_(who) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const members = jget_('MEMBERS', []), requests = jget_('REQUESTS', []);
+    let m = members.find(x => x.id === who.id);
+    if (m) {
+      if (!who.web && m.name !== who.name) { m.name = who.name; jset_('MEMBERS', members); }
+      return m;
+    }
+    if (who.web) return null;                       // вход в браузере выдаётся только участникам
+    if (!members.length) {
+      m = { id: who.id, name: who.name, user: who.user || '', role: 'owner', at: Date.now() };
+      jset_('MEMBERS', [m]); return m;
+    }
+    if (!requests.some(x => x.id === who.id)) {
+      if (requests.length >= 20) requests.shift();
+      requests.push({ id: who.id, name: who.name, user: who.user || '', at: Date.now() });
+      jset_('REQUESTS', requests);
+      notifyOwner_(members, '«Ремонт»: ' + who.name + (who.user ? ' (@' + who.user + ')' : '') + ' просит доступ к затратам. Откройте приложение → Настройки → Участники.');
+    }
+    return 'pending';
+  } finally { try { lock.releaseLock(); } catch (e) {} }
+}
+
+function notifyOwner_(members, text) {
+  try {
+    const owner = members.find(x => x.role === 'owner'); const token = PropertiesService.getScriptProperties().getProperty('BOT_TOKEN');
+    if (!owner || !token) return;
+    UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/sendMessage', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      payload: JSON.stringify({ chat_id: owner.id, text: text }) });
+  } catch (e) {}
+}
+
+function lists_() {
+  return { members: jget_('MEMBERS', []).map(x => ({ id: x.id, name: x.name, user: x.user || '', role: x.role })),
+    requests: jget_('REQUESTS', []).map(x => ({ id: x.id, name: x.name, user: x.user || '', at: x.at })) };
+}
+
+function membersOp_(req) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const id = +req.id, role = req.role === 'view' ? 'view' : 'edit';
+    let members = jget_('MEMBERS', []), requests = jget_('REQUESTS', []);
+    if (req.op === 'req_ok') {
+      const r = requests.find(x => x.id === id);
+      if (r && !members.some(x => x.id === id)) {
+        if (members.length >= MAX_MEMBERS) return { ok: false, err: 'full' };
+        members.push({ id: r.id, name: r.name, user: r.user || '', role: role, at: Date.now() });
+        try {
+          const token = PropertiesService.getScriptProperties().getProperty('BOT_TOKEN');
+          if (token) UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/sendMessage', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+            payload: JSON.stringify({ chat_id: r.id, text: '«Ремонт»: доступ открыт (' + (role === 'view' ? 'только просмотр' : 'с правом изменения') + '). Откройте приложение ещё раз.' }) });
+        } catch (e) {}
+      }
+      requests = requests.filter(x => x.id !== id);
+    } else if (req.op === 'req_no') {
+      requests = requests.filter(x => x.id !== id);
+    } else if (req.op === 'member_set') {
+      const m = members.find(x => x.id === id);
+      if (m && m.role !== 'owner') {
+        if (req.role === 'remove') {
+          members = members.filter(x => x.id !== id);
+          const all = jget_('WEBSESS', {}); Object.keys(all).forEach(k => { if (all[k].id === id) delete all[k]; }); jset_('WEBSESS', all);
+        } else m.role = role;
+      }
+    }
+    jset_('MEMBERS', members); jset_('REQUESTS', requests);
+    const L = lists_();
+    return { ok: true, members: L.members, requests: L.requests };
+  } finally { try { lock.releaseLock(); } catch (e) {} }
+}
+
+/* ---- вход в браузере: браузер придумывает секрет, показывает ссылку на мини-приложение с кодом
+   (код = начало SHA-256 от секрета). Человек подтверждает в Telegram — там личность проверена подписью.
+   Затем браузер по своему секрету получает ключ входа. Здесь хранится только отпечаток ключа. ---- */
+function webAuth_(token) {
+  token = String(token || ''); if (!/^[0-9a-f]{48,80}$/.test(token)) return null;
+  const x = jget_('WEBSESS', {})[sha_(token).slice(0, 32)];
+  if (!x || Date.now() - (x.at || 0) > WEB_DAYS * 864e5) return null;
+  return { id: x.id, name: x.name, web: true };
+}
+function webLogin_(req) {
+  const c = CacheService.getScriptCache();
+  if (req.op === 'web_start') {
+    const code0 = String(req.code || ''); if (!/^[0-9a-f]{16}$/.test(code0)) return { ok: false, err: 'bad_code' };
+    c.put('ws_' + code0, '1', 900);
+    return { ok: true, bot: botName_() };
+  }
+  const secret = String(req.secret || ''); if (!/^[0-9a-f]{64}$/.test(secret)) return { ok: false, err: 'bad_code' };
+  const code = sha_(secret).slice(0, 16);
+  const hit = c.get('wp_' + code);
+  if (!hit) return { ok: true, pending: true, alive: !!c.get('ws_' + code) };
+  const a = JSON.parse(hit); const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const all = jget_('WEBSESS', {}), now = Date.now();
+    Object.keys(all).forEach(k => { if (now - (all[k].at || 0) > WEB_DAYS * 864e5) delete all[k]; });
+    const byAge = ks => ks.sort((x, y) => (all[x].at || 0) - (all[y].at || 0));
+    const mine = byAge(Object.keys(all).filter(k => all[k].id === a.id)); while (mine.length >= 6) delete all[mine.shift()];
+    const rest = byAge(Object.keys(all)); while (rest.length >= 40) delete all[rest.shift()];
+    all[sha_(token).slice(0, 32)] = { id: a.id, name: a.name, at: now, ua: clip_(String(req.ua || '').replace(/[^\w .,()А-Яа-яЁё-]/g, ''), 40) };
+    jset_('WEBSESS', all);
+  } finally { try { lock.releaseLock(); } catch (e) {} }
+  c.remove('wp_' + code); c.remove('ws_' + code);
+  return { ok: true, token: token, you: { id: a.id, name: a.name } };
+}
+function webApprove_(who, req) {
+  const code = String(req.code || ''); if (!/^[0-9a-f]{16}$/.test(code)) return { ok: false, err: 'bad_code' };
+  const c = CacheService.getScriptCache(); if (!c.get('ws_' + code)) return { ok: false, err: 'expired' };
+  c.put('wp_' + code, JSON.stringify({ id: who.id, name: who.name }), 600);
+  return { ok: true };
+}
+function webLogout_(token) {
+  token = String(token || ''); if (!token) return { ok: true };
+  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try { const all = jget_('WEBSESS', {}); delete all[sha_(token).slice(0, 32)]; jset_('WEBSESS', all); return { ok: true }; }
+  finally { try { lock.releaseLock(); } catch (e) {} }
+}
+
+function botName_() {
+  const p = PropertiesService.getScriptProperties();
+  let n = p.getProperty('BOT_NAME');
+  if (!n) {
+    try {
+      const token = p.getProperty('BOT_TOKEN');
+      if (!token) return '';
+      const r = JSON.parse(UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/getMe', { muteHttpExceptions: true }).getContentText());
+      n = r && r.result && r.result.username; if (n) p.setProperty('BOT_NAME', n);
+    } catch (e) {}
+  }
+  return n || '';
+}
+
+function showMembers() {
+  const L = lists_();
+  console.log('Участники:\n' + (L.members.map(m => m.role + ' — ' + m.name + (m.user ? ' @' + m.user : '') + ' (' + m.id + ')').join('\n') || 'пока никого'));
+  console.log('Ждут одобрения:\n' + (L.requests.map(m => m.name + (m.user ? ' @' + m.user : '') + ' (' + m.id + ')').join('\n') || 'никого'));
+  console.log('BOT_TOKEN ' + (PropertiesService.getScriptProperties().getProperty('BOT_TOKEN') ? 'задан' : 'НЕ задан') + ', бот: @' + (botName_() || '?'));
+}
+function resetOwner() {
+  const P = PropertiesService.getScriptProperties();
+  P.deleteProperty('MEMBERS'); P.deleteProperty('REQUESTS'); P.deleteProperty('WEBSESS');
+  console.log('Участники сброшены. Следующий, кто войдёт через Telegram, станет владельцем.');
 }
